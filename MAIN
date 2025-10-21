@@ -1,0 +1,959 @@
+import cv2
+import numpy as np
+import zxingcpp
+from threading import Thread
+from queue import Queue
+from queue import Full
+import time
+import tkinter as tk
+from tkinter import ttk
+from PIL import Image, ImageTk
+
+scan_qr = True
+scan_aztec = False
+# scan_datamatrix = False
+# scan_code128 = False
+# scan_barcode=False
+enable_master =False
+enable_qrcode =False
+enable_aztec =False
+
+zoom_left = 1.0
+zoom_right = 1.0
+zoom_master = 1.0 
+
+params = {
+        "brightness": 0,        
+        "contrast": 1.0,       
+        "saturation": 1.0,      
+        "hue": 0,              
+        "sharpness": 0,         
+        "blur": 0,             
+        "denoise": 0,          
+        "threshold_enable": False,
+        "threshold_value": 127,
+        "threshold_max": 255,
+        "adaptive_thresh": False,
+        "invert": False,
+        "grayscale": False,
+        "clahe": False,
+        "clahe_clip": 2.0,      
+        "clahe_grid": 8,     
+        "rotation": 0,        
+        "overlay_alpha": 0.5,  
+        "bbox_thickness": 2,    
+    }
+
+
+
+def process_image_enhancements(frame):
+        global params
+        img = frame.copy().astype(np.float32)
+
+       
+        if params["brightness"] != 0 or params["contrast"] != 1.0:
+            img = cv2.convertScaleAbs(img, alpha=params["contrast"], beta=params["brightness"])
+
+        
+        if params["saturation"] != 1.0 or params["hue"] != 0:
+            hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV).astype(np.float32)
+            hsv[..., 1] *= params["saturation"]
+            hsv[..., 0] = (hsv[..., 0] + params["hue"]) % 180
+            hsv = np.clip(hsv, 0, 255).astype(np.uint8)
+            img = cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)
+        
+        blur_k = params["blur"]
+        if blur_k > 0:
+            k = int(blur_k) * 2 + 1
+            img = cv2.GaussianBlur(img, (k, k), 0)
+
+        
+        sharp = params["sharpness"]
+        if sharp > 0:
+            kernel = np.array([[-1, -1, -1],
+                            [-1, 9 + sharp, -1],
+                            [-1, -1, -1]])
+            img = cv2.filter2D(img, -1, kernel)
+
+        
+        denoise = params["denoise"]
+        if denoise > 0:
+            img = cv2.fastNlMeansDenoisingColored(img.astype(np.uint8), None, denoise, denoise, 7, 21)
+
+       
+        if params["grayscale"]:
+            gray = cv2.cvtColor(img.astype(np.uint8), cv2.COLOR_BGR2GRAY)
+            img = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+
+       
+        if params["clahe"]:
+            lab = cv2.cvtColor(img.astype(np.uint8), cv2.COLOR_BGR2LAB)
+            clahe = cv2.createCLAHE(clipLimit=params["clahe_clip"], tileGridSize=(params["clahe_grid"], params["clahe_grid"]))
+            lab[:, :, 0] = clahe.apply(lab[:, :, 0])
+            img = cv2.cvtColor(lab, cv2.COLOR_LAB2BGR)
+
+     
+        if params["threshold_enable"]:
+            gray = cv2.cvtColor(img.astype(np.uint8), cv2.COLOR_BGR2GRAY)
+            if params["adaptive_thresh"]:
+                img_thresh = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 11, 2)
+            else:
+                _, img_thresh = cv2.threshold(gray, params["threshold_value"], params["threshold_max"], 
+                                            cv2.THRESH_BINARY_INV if params["invert"] else cv2.THRESH_BINARY)
+            img = cv2.cvtColor(img_thresh, cv2.COLOR_GRAY2BGR)
+
+    
+        rot = params["rotation"]
+        if rot != 0:
+            h, w = img.shape[:2]
+            center = (w // 2, h // 2)
+            M = cv2.getRotationMatrix2D(center, rot, 1.0)
+            img = cv2.warpAffine(img.astype(np.uint8), M, (w, h), flags=cv2.INTER_LINEAR)
+
+        return img.astype(np.uint8)
+
+def setup_rois(frame, gap=30):
+        h, w = frame.shape[:2]
+        roi_width = (w - gap) // 2
+        roi_height = h // 2
+        roi_y = h - roi_height
+
+        roi_left = (0, roi_y, roi_width, roi_height, "left")
+        roi_right_x = roi_width + gap
+        if roi_right_x + roi_width > w:
+            roi_width = w - roi_right_x
+        roi_right = (roi_right_x, roi_y, roi_width, roi_height, "right")
+
+        return [roi_left, roi_right]
+
+def decode_worker(_unused, frame_queue, result_queue, roi_id):
+    global scan_qr, scan_aztec
+
+    while True:
+        item = frame_queue.get()
+        if item is None:
+            frame_queue.task_done()
+            break
+
+        roi_frame_bgr, (x_offset, y_offset) = item
+        try:
+            roi_rgb = cv2.cvtColor(roi_frame_bgr, cv2.COLOR_BGR2RGB)
+        except Exception:
+            roi_rgb = roi_frame_bgr.copy()
+
+        results = []
+        try:
+
+            formats_str = []
+            if scan_qr:
+                formats_str.append("qrcode")
+            if scan_aztec:
+                formats_str.append("aztec")
+            if not formats_str:
+                formats_str.append("qrcode")
+
+            barcode_formats = zxingcpp.barcode_formats_from_str(",".join(formats_str))
+            results = zxingcpp.read_barcodes(roi_rgb, formats=barcode_formats)
+        except Exception:
+            results = []
+
+        valid_results = []
+        for r in results:
+            parsed = getattr(r, "text", None)
+            if parsed and str(parsed).strip():
+                try:
+                    pos = r.position
+                    points = [
+                        (int(pos.top_left.x), int(pos.top_left.y)),
+                        (int(pos.top_right.x), int(pos.top_right.y)),
+                        (int(pos.bottom_right.x), int(pos.bottom_right.y)),
+                        (int(pos.bottom_left.x), int(pos.bottom_left.y)),
+                    ]
+                    points_offset = [[p[0] + x_offset, p[1] + y_offset] for p in points]
+                except Exception:
+                    points_offset = []
+                barcode_type = r.format.name if hasattr(r.format, "name") else str(r.format)
+                valid_results.append((str(parsed), points_offset, roi_id, barcode_type)) 
+
+        if valid_results:
+            try:
+                result_queue.put_nowait(valid_results)
+            except Full:
+                pass
+
+        frame_queue.task_done()
+
+def process_rois(frame, rois, frame_queues):
+    global enable_qrcode, enable_aztec, enable_master, zoom_left, zoom_right, zoom_master, params
+
+    h, w = frame.shape[:2]
+    if enable_master:
+        zm = max(zoom_master, 1.0)
+        center_x, center_y = w // 2, h // 2
+        zoom_w, zoom_h = int(w / zm), int(h / zm)
+        x1 = max(center_x - zoom_w // 2, 0)
+        y1 = max(center_y - zoom_h // 2, 0)
+        x2 = min(center_x + zoom_w // 2, w)
+        y2 = min(center_y + zoom_h // 2, h)
+        cropped = frame[y1:y2, x1:x2]
+        frame = cv2.resize(cropped, (w, h), interpolation=cv2.INTER_LANCZOS4)
+
+        kernel_sharp = np.array([[-1,-1,-1], [-1,9,-1], [-1,-1,-1]])
+        frame = cv2.filter2D(frame, -1, kernel_sharp)
+
+        if "master" not in frame_queues:
+            frame_queues["master"] = Queue(maxsize=1)
+        try:
+            frame_queues["master"].put_nowait((frame.copy(), (0, 0)))
+        except:
+            pass
+
+        cv2.putText(frame, f"(Zoom {zm:.1f}x)", (30,50),
+                    cv2.FONT_HERSHEY_SIMPLEX, 1, (0,255,0), 2)
+
+        return frame
+    for (x, y, rw, rh, roi_id) in rois:
+        original_roi = frame[y:y+rh, x:x+rw].copy()
+        is_enabled = True
+        if roi_id == "left":
+            is_enabled = enable_qrcode
+        elif roi_id == "right":
+            is_enabled = enable_aztec
+
+        if not is_enabled:
+            overlay = np.zeros_like(original_roi, dtype=np.uint8)
+            overlay[:] = (0,0,255)
+            alpha = params.get("overlay_alpha", 0.5)
+            cv2.addWeighted(overlay, alpha, frame[y:y+rh, x:x+rw], 1-alpha, 0, frame[y:y+rh, x:x+rw])
+            text = f"Disabled {'Left' if roi_id=='left' else 'Right'}"
+            (text_width, text_height), baseline = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.7, 2)
+            text_x = x + (rw - text_width) // 2
+            text_y = y + (rh + text_height) // 2 
+            cv2.putText(frame, text, (text_x, text_y), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
+                    
+        zm = 1.0
+        if roi_id == "left":
+            zm = max(zoom_left, 1.0)
+        elif roi_id == "right":
+            zm = max(zoom_right, 1.0)
+
+        if zm > 1.0:
+            rh_center, rw_center = rh // 2, rw // 2
+            crop_w = max(1, int(rw / zm))
+            crop_h = max(1, int(rh / zm))
+            x1_r = max(rw_center - crop_w // 2, 0)
+            y1_r = max(rh_center - crop_h // 2, 0)
+            x2_r = min(rw_center + crop_w // 2, rw)
+            y2_r = min(rh_center + crop_h // 2, rh)
+            cropped = original_roi[y1_r:y2_r, x1_r:x2_r]
+            zoomed_roi = cv2.resize(cropped, (rw, rh), interpolation=cv2.INTER_LANCZOS4)
+            frame[y:y+rh, x:x+rw] = zoomed_roi
+            send_to_decoder = zoomed_roi
+        else:
+            send_to_decoder = original_roi
+
+        if send_to_decoder.size > 0:
+            try:
+                frame_queues[roi_id].put_nowait((send_to_decoder.copy(), (x, y)))
+            except:
+                pass
+
+        thickness = max(1, int(params.get("bbox_thickness", 2)))
+        cv2.rectangle(frame, (x, y), (x+rw, y+rh), (255,255,255), thickness)
+
+        if zm > 1.0:
+            cv2.putText(frame, f"{roi_id.capitalize()} Zoom {zm:.1f}x", 
+                        (x+5, y+20), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0,255,0), 2)
+
+    return frame
+
+def process_results(frame, result_queue, barcode_cooldown, cooldown_seconds=0.5):
+    new_barcodes = []
+    captured_images = []  
+    barcode_types = []
+
+    while not result_queue.empty():
+        results = result_queue.get()
+        for barcode_data, points, roi_id, barcode_type in results: 
+            now = time.time()
+            last = barcode_cooldown.get(barcode_data, 0)
+            if now - last > cooldown_seconds:
+                barcode_cooldown[barcode_data] = now
+                new_barcodes.append(barcode_data)
+                barcode_types.append(barcode_type) 
+
+          
+                if points and len(points) >= 4:
+                    x_min = int(min(p[0] for p in points))
+                    y_min = int(min(p[1] for p in points))
+                    x_max = int(max(p[0] for p in points))
+                    y_max = int(max(p[1] for p in points))
+                    crop_img = frame[y_min:y_max, x_min:x_max].copy()
+                    captured_images.append(crop_img)
+            if points and len(points) >= 4:
+                x_min = int(min(p[0] for p in points))
+                y_min = int(min(p[1] for p in points))
+                x_max = int(max(p[0] for p in points))
+                y_max = int(max(p[1] for p in points))
+                thickness = max(1, int(params["bbox_thickness"]))
+                cv2.rectangle(frame, (x_min, y_min), (x_max, y_max), (0, 255, 0), thickness)
+
+    return new_barcodes, captured_images, barcode_types
+
+
+class BarcodeApp:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("Barcode Scanner")
+        self.root.attributes('-fullscreen', True) 
+        self.root.configure(bg="#1e1e1e")
+        style = ttk.Style()
+        style.theme_use("clam")
+        style.configure("TFrame", background="#252526")
+        style.configure("TLabelframe", background="#252526", foreground="#ffffff", bordercolor="#4caf50")
+        style.configure("TLabelframe.Label", background="#252526", foreground="#4caf50", font=("Consolas", 10, "bold"))
+        style.configure("TLabel", background="#252526", foreground="#e0e0e0", font=("Consolas", 10))
+        style.configure("Header.TLabel", background="#1b5e20", foreground="white",
+                        font=("Consolas", 18, "bold"), padding=8)
+        style.configure("SubHeader.TLabel", background="#2d2d2d", foreground="#4caf50",
+                        font=("Consolas", 10, "bold"), padding=6)
+        style.configure("TButton",
+                        font=("Consolas", 10, "bold"),
+                        foreground="white",
+                        background="#4caf50",
+                        padding=6,
+                        relief="flat")
+        style.map("TButton",
+                  background=[("active", "#2e7d32"), ("disabled", "#555555")],
+                  foreground=[("disabled", "#aaaaaa")])
+        style.configure("TCheckbutton", background="#252526", foreground="#e0e0e0", font=("Consolas", 10))
+        style.map("TCheckbutton",
+                  background=[("active", "#2d2d2d")],
+                  foreground=[("active", "#4caf50")])
+        style.configure("Horizontal.TScale", troughcolor="#333333", background="#4caf50", sliderrelief="flat")
+        style.configure("Treeview",
+                        background="#2d2d2d",
+                        foreground="#e0e0e0",
+                        fieldbackground="#2d2d2d",
+                        font=("Consolas", 9))
+        style.configure("Treeview.Heading",
+                        background="#333333",
+                        foreground="#4caf50",
+                        font=("Consolas", 9, "bold"))
+        style.map("Treeview", background=[("selected", "#3a3a3a")])
+
+        header = ttk.Label(root, text="BARCODE SCANNER", style="Header.TLabel", anchor="center")
+        header.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(5, 10))
+
+        camera_frame = ttk.Frame(root, padding=10)
+        control_frame = ttk.Frame(root, padding=10)
+        param_frame = ttk.Frame(root, padding=10)
+
+        camera_frame.grid(row=1, column=0, sticky="nsew", padx=(10, 5))
+        control_frame.grid(row=1, column=1, sticky="nsew", padx=(5, 5))
+        param_frame.grid(row=1, column=2, sticky="nsew", padx=(5, 10))
+
+        root.grid_columnconfigure(0, weight=2)
+        root.grid_columnconfigure(1, weight=1)
+        root.grid_columnconfigure(2, weight=1)
+        root.grid_rowconfigure(1, weight=1)
+        camera_frame.grid_rowconfigure(0, weight=0)  
+        camera_frame.grid_rowconfigure(1, weight=1) 
+        camera_frame.grid_rowconfigure(2, weight=0) 
+        camera_frame.grid_columnconfigure(0, weight=1)
+        top_results_frame = tk.Frame(camera_frame, bg="#252526")
+        top_results_frame.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+        top_results_frame.grid_columnconfigure(0, weight=1)
+        top_results_frame.grid_columnconfigure(1, weight=1)
+        self.qr_result_title = tk.Label(
+            top_results_frame,
+            text="QR CODE RESULT",
+            bg="#333333",
+            fg="#4caf50",
+            font=("Consolas", 10, "bold"),
+            anchor="w",
+            padx=5,
+            pady=2
+        )
+        self.qr_result_title.grid(row=0, column=0, sticky="ew", padx=(0, 5))
+
+        self.detected_qr_label = tk.Label(
+            top_results_frame,
+            bg="#1e1e1e",
+            fg="#e0e0e0",
+            font=("Consolas", 10),
+            justify="left",
+            anchor="nw",
+            bd=1,
+            relief="solid",
+            padx=6,
+            pady=4,
+            width=25,
+            height=5,
+            text="---",
+            wraplength=180
+        )
+        self.detected_qr_label.grid(row=1, column=0, sticky="ew", padx=(0, 5))
+        self.aztec_result_title = tk.Label(
+            top_results_frame,
+            text="AZTEC RESULT",
+            bg="#333333",
+            fg="#ff9800",
+            font=("Consolas", 10, "bold"),
+            anchor="w",
+            padx=5,
+            pady=2
+        )
+        self.aztec_result_title.grid(row=0, column=1, sticky="ew", padx=(5, 0))
+
+        self.detected_aztec_label = tk.Label(
+            top_results_frame,
+            bg="#1e1e1e",
+            fg="#e0e0e0",
+            font=("Consolas", 10),
+            justify="left",
+            anchor="nw",
+            bd=1,
+            relief="solid",
+            padx=6,
+            pady=4,
+            width=25,
+            height=5,
+            text="---",
+            wraplength=180
+        )
+        self.detected_aztec_label.grid(row=1, column=1, sticky="ew", padx=(5, 0))
+        self.video_label = tk.Label(
+            camera_frame, bg="#1e1e1e", bd=2, relief="solid"
+        )
+        self.video_label.grid(row=1, column=0, sticky="nsew", pady=5)
+        bottom_images_frame = tk.Frame(camera_frame, bg="#252526")
+        bottom_images_frame.grid(row=2, column=0, sticky="ew", pady=(10, 0))
+        bottom_images_frame.grid_columnconfigure(0, weight=1)
+        bottom_images_frame.grid_columnconfigure(1, weight=1)
+        bottom_images_frame.grid_columnconfigure(2, weight=1)  
+        self.qr_crop_title = tk.Label(
+            bottom_images_frame,
+            text="QR CROP",
+            bg="#333333",
+            fg="#4caf50",
+            font=("Consolas", 10, "bold"),
+            anchor="w",
+            padx=5,
+            pady=2
+        )
+        self.qr_crop_title.grid(row=0, column=0, sticky="ew", padx=(0, 5))
+
+        self.qr_crop_label = tk.Label(
+            bottom_images_frame,
+            bg="#1e1e1e",
+            bd=1,
+            relief="solid"
+        )
+        self.qr_crop_label.grid(row=1, column=0, sticky="ew", padx=(0, 5), pady=(2, 0))
+        self.aztec_crop_title = tk.Label(
+            bottom_images_frame,
+            text="AZTEC CROP",
+            bg="#333333",
+            fg="#ff9800",
+            font=("Consolas", 10, "bold"),
+            anchor="w",
+            padx=5,
+            pady=2
+        )
+        self.aztec_crop_title.grid(row=0, column=1, sticky="ew", padx=(5, 5))
+
+        self.aztec_crop_label = tk.Label(
+            bottom_images_frame,
+            bg="#1e1e1e",
+            bd=1,
+            relief="solid"
+        )
+        self.aztec_crop_label.grid(row=1, column=1, sticky="ew", padx=(5, 5), pady=(2, 0))
+
+        self.full_frame_title = tk.Label(
+            bottom_images_frame,
+            text="FULL FRAME",
+            bg="#333333",
+            fg="#2196f3",  
+            font=("Consolas", 10, "bold"),
+            anchor="w",
+            padx=5,
+            pady=2
+        )
+        self.full_frame_title.grid(row=0, column=2, sticky="ew", padx=(5, 0))
+
+        self.full_frame_label = tk.Label(
+            bottom_images_frame,
+            bg="#1e1e1e",
+            bd=1,
+            relief="solid"
+        )
+        self.full_frame_label.grid(row=1, column=2, sticky="ew", padx=(5, 0), pady=(2, 0)) 
+        self.detected_list = []
+        control_frame.grid_rowconfigure(18, weight=1)
+        control_frame.grid_columnconfigure(0, weight=1)
+
+        ttk.Label(
+            control_frame,
+            text="CONFIGURATION",
+            font=("Consolas", 8, "bold"),
+            foreground="#4caf50",
+            anchor="center"
+        ).grid(row=0, column=0, pady=(0, 12), sticky="ew")
+
+        style.configure("Toggle.TButton",
+                        font=("Segoe UI", 6, "bold"),
+                        foreground="white",
+                        background="#43a047",
+                        padding=6,
+                        relief="flat")
+        style.map("Toggle.TButton", background=[("active", "#1b5e20")])
+
+        self.qr_button = ttk.Button(control_frame, text="LEFT Enabled", command=self.toggle_qr, style="Toggle.TButton")
+        self.qr_button.grid(row=1, column=0, sticky="ew", pady=3, padx=5)
+
+        self.aztec_button = ttk.Button(control_frame, text="RIGHT Enabled", command=self.toggle_aztec, style="Toggle.TButton")
+        self.aztec_button.grid(row=2, column=0, sticky="ew", pady=3, padx=5)
+
+        self.master_button = ttk.Button(control_frame, text="MASTER Enabled", command=self.toggle_master, style="Toggle.TButton")
+        self.master_button.grid(row=3, column=0, sticky="ew", pady=3, padx=5)
+
+        sep1 = ttk.Separator(control_frame, orient="horizontal")
+        sep1.grid(row=4, column=0, sticky="ew", pady=12, padx=5)
+
+        ttk.Label(control_frame, text="ZOOM LEFT", foreground="#aaaaaa").grid(row=5, column=0, pady=(8, 0), sticky="w", padx=5)
+        self.zoom_slider_left = ttk.Scale(control_frame, from_=1.0, to=8.0, value=1.0,
+                                          orient=tk.HORIZONTAL, command=self.update_zoom_left)
+        self.zoom_slider_left.grid(row=6, column=0, sticky="ew", padx=5, pady=4)
+
+        ttk.Label(control_frame, text="ZOOM RIGHT", foreground="#aaaaaa").grid(row=7, column=0, pady=(8, 0), sticky="w", padx=5)
+        self.zoom_slider_right = ttk.Scale(control_frame, from_=1.0, to=8.0, value=1.0,
+                                           orient=tk.HORIZONTAL, command=self.update_zoom_right)
+        self.zoom_slider_right.grid(row=8, column=0, sticky="ew", padx=5, pady=4)
+
+        ttk.Label(control_frame, text="ZOOM MASTER", foreground="#aaaaaa").grid(row=9, column=0, pady=(8, 0), sticky="w", padx=5)
+        self.zoom_slider_master = ttk.Scale(control_frame, from_=1.0, to=8.0, value=1.0,
+                                            orient=tk.HORIZONTAL, command=self.update_zoom_master)
+        self.zoom_slider_master.grid(row=10, column=0, sticky="ew", padx=5, pady=4)
+
+        sep2 = ttk.Separator(control_frame, orient="horizontal")
+        sep2.grid(row=11, column=0, sticky="ew", pady=12, padx=5)
+
+        style.configure("Reset.TButton",
+                        font=("Segoe UI", 6, "bold"),
+                        foreground="white",
+                        background="#f44336",
+                        padding=6,
+                        relief="flat")
+        style.map("Reset.TButton", background=[("active", "#d32f2f")])
+
+        self.reset_button = ttk.Button(control_frame, text="RESET EFFECTS",
+                                    command=self.reset_effects,
+                                    style="Reset.TButton")
+        self.reset_button.grid(row=13, column=0, sticky="ew", pady=(18, 6), padx=5)
+
+        style.configure("Small.TCheckbutton", font=("Segoe UI", 7))
+        barcode_frame = ttk.LabelFrame(control_frame, text="TYPE", padding=(0, 10))
+        barcode_frame.grid(row=14, column=0, sticky="ew", pady=(18, 6), padx=5)
+        self.barcode_types = {
+            "QR Code": tk.BooleanVar(value=True),
+            "Aztec": tk.BooleanVar(value=False),
+        }
+
+        row = 0
+        for name, var in self.barcode_types.items():
+            cb = ttk.Checkbutton(
+                barcode_frame,
+                text=name,
+                variable=var,
+                command=self.update_barcode_selection,
+                style="Small.TCheckbutton"
+            )
+            cb.grid(row=row, column=0, sticky="w", padx=2, pady=3)
+            row += 1
+
+        self.toggle_param_btn = ttk.Button(control_frame, text="HIDE PARAMETERS",
+                                        command=self.toggle_param_panel,
+                                        style="Toggle.TButton")
+        self.toggle_param_btn.grid(row=15, column=0, sticky="ew", pady=(25, 5), padx=5)
+        self.param_vars = {}
+        self.param_visible = True
+        self.scan_log = [] 
+
+      
+        param_frame.grid_rowconfigure(0, weight=1)
+        param_frame.grid_columnconfigure(0, weight=1)
+
+    
+        self.param_wrapper = ttk.Frame(param_frame)
+        self.param_wrapper.grid(row=0, column=0, sticky="nsew")
+
+        self.param_canvas = tk.Canvas(self.param_wrapper, bg="#2d2d2d", highlightthickness=0)
+        self.scrollbar = ttk.Scrollbar(self.param_wrapper, orient="vertical", command=self.param_canvas.yview)
+        self.scrollable_frame = tk.Frame(self.param_canvas, bg="#2d2d2d")
+        self.scrollable_frame.bind(
+            "<Configure>",
+            lambda e: self.param_canvas.configure(scrollregion=self.param_canvas.bbox("all"))
+        )
+        self.param_canvas.create_window((0, 0), window=self.scrollable_frame, anchor="nw")
+        self.param_canvas.configure(yscrollcommand=self.scrollbar.set)
+
+        self.param_canvas.grid(row=0, column=0, sticky="nsew")
+        self.scrollbar.grid(row=0, column=1, sticky="ns")
+        self.param_wrapper.grid_rowconfigure(0, weight=1)
+        self.param_wrapper.grid_columnconfigure(0, weight=1)
+
+        self.log_table_frame = tk.Frame(param_frame, bg="#1e1e1e", bd=0, highlightthickness=0)
+        self.log_table_frame.grid(row=0, column=0, sticky="nsew", padx=0, pady=0)
+        self.log_table_frame.grid_remove()
+        style = ttk.Style()
+        style.configure("Log.Treeview.Heading",
+                        background="#2d2d2d",          
+                        foreground="#ff9800",          
+                        font=("Segoe UI", 10, "bold"),
+                        padding=(0, 6),
+                        borderwidth=0,
+                        relief="flat")
+        style.configure("Log.Treeview",
+                        background="#1e1e1e",                    
+                        fieldbackground="#1e1e1e",
+                        font=("Segoe UI", 10),
+                        rowheight=28,
+                        borderwidth=0)
+
+        # Efek hover & seleksi
+        style.map("Log.Treeview",
+                  background=[("selected", "#43A047")],  
+                  foreground=[("selected", "#ffffff")])
+
+        # Buat Treeview
+        columns = ("date", "time", "hasil", "jenis")
+        self.tree = ttk.Treeview(
+            self.log_table_frame,
+            columns=columns,
+            show="headings",
+            height=128,
+            style="Log.Treeview"
+        )
+        self.tree.heading("date", text="Date")
+        self.tree.heading("time", text="Time")
+        self.tree.heading("hasil", text="Scan Result")
+        self.tree.heading("jenis", text="Type")
+        self.tree.column("date", width=90, anchor="center", stretch=False)
+        self.tree.column("time", width=75, anchor="center", stretch=False)
+        self.tree.column("hasil", width=180, anchor="w", stretch=True)
+        self.tree.column("jenis", width=90, anchor="center", stretch=False)
+
+        self.tree.tag_configure('odd', background='#2a2e2a')
+        self.tree.tag_configure('even', background='#252925')
+        tree_scroll = ttk.Scrollbar(self.log_table_frame, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=tree_scroll.set)
+        self.tree.pack(side="left", fill="both", expand=True, padx=(0, 4))
+        tree_scroll.pack(side="right", fill="y")
+
+        groups = [
+            ("LIGHTING & COLOR", [
+                ("brightness", -100, 100, 0, "int"),
+                ("contrast", 0.0, 3.0, 1.0, "float"),
+                ("saturation", 0.0, 3.0, 1.0, "float"),
+                ("hue", -180, 180, 0, "int"),
+            ]),
+            ("SHARPNESS & NOISE", [
+                ("sharpness", 0, 10, 0, "int"),
+                ("blur", 0, 10, 0, "int"),
+                ("denoise", 0, 30, 0, "int"),
+            ]),
+            ("THRESHOLD & BINARIZATION", [
+                ("threshold_enable", None, None, False, "bool"),
+                ("threshold_value", 0, 255, 127, "int"),
+                ("adaptive_thresh", None, None, False, "bool"),
+                ("invert", None, None, False, "bool"),
+            ]),
+            ("COLOR TRANSFORM", [
+                ("grayscale", None, None, False, "bool"),
+                ("clahe", None, None, False, "bool"),
+                ("clahe_clip", 1.0, 10.0, 2.0, "float"),
+                ("clahe_grid", 2, 16, 8, "int"),
+            ]),
+            ("DISPLAY & OVERLAY", [
+                ("rotation", -30, 30, 0, "int"),
+                ("overlay_alpha", 0.0, 1.0, 0.5, "float"),
+                ("bbox_thickness", 1, 5, 2, "int"),
+            ])
+        ]
+
+        current_row = 0
+        for group_name, items in groups:
+            label = ttk.Label(self.scrollable_frame, text=group_name, font=("Consolas", 10, "bold"), foreground="#ff9800")
+            label.grid(row=current_row, column=0, columnspan=3, sticky="w", pady=(12, 6))
+            current_row += 1
+
+            for name, minv, maxv, default, ptype in items:
+                if ptype == "bool":
+                    var = tk.BooleanVar(value=default)
+                    cb = ttk.Checkbutton(
+                        self.scrollable_frame,
+                        text=name.replace("_", " ").upper(),
+                        variable=var,
+                        command=lambda n=name, v=var: self.update_param(n, v.get())
+                    )
+                    cb.grid(row=current_row, column=0, columnspan=3, sticky="w", padx=5, pady=3)
+                    self.param_vars[name] = var
+                    current_row += 1
+                else:
+                    var = tk.DoubleVar(value=default) if ptype == "float" else tk.IntVar(value=default)
+                    label_text = str(default) if ptype == "int" else f"{default:.2f}"
+                    value_label = ttk.Label(self.scrollable_frame, text=label_text, foreground="#aaaaaa")
+
+                    scale = ttk.Scale(
+                        self.scrollable_frame,
+                        from_=minv,
+                        to=maxv,
+                        variable=var,
+                        orient="horizontal",
+                        command=lambda val, n=name, l=value_label: self.update_param_and_label(n, val, l)
+                    )
+
+                    ttk.Label(self.scrollable_frame, text=name.replace("_", " ").upper(), foreground="#e0e0e0").grid(
+                        row=current_row, column=0, sticky="w", padx=(5, 10)
+                    )
+                    scale.grid(row=current_row, column=1, sticky="ew", padx=(0, 5))
+                    value_label.grid(row=current_row, column=2, sticky="e", padx=(0, 5))
+
+                    self.scrollable_frame.grid_columnconfigure(1, weight=1)
+                    self.param_vars[name] = var
+                    current_row += 1
+
+        self.running = True
+        self.cap = cv2.VideoCapture(0, cv2.CAP_DSHOW)
+        self.frame_queues = {"left": Queue(maxsize=2), "right": Queue(maxsize=1), "master": Queue(maxsize=2)}
+        self.result_queue = Queue()
+        self.barcode_cooldown = {}
+        self.update_qr_aztec_buttons()
+        self.last_qr_content = None
+        self.last_aztec_content = None
+
+        
+
+        for roi_id in self.frame_queues:
+            t = Thread(target=decode_worker, args=(None, self.frame_queues[roi_id],
+                                                  self.result_queue, roi_id), daemon=True)
+            t.start()
+
+        self.update_frame()
+
+    def reset_effects(self):
+        global params
+        default_params = {
+            "brightness": 0,
+            "contrast": 1.0,
+            "saturation": 1.0,
+            "hue": 0,
+            "sharpness": 0,
+            "blur": 0,
+            "denoise": 0,
+            "threshold_enable": False,
+            "threshold_value": 127,
+            "adaptive_thresh": False,
+            "invert": False,
+            "grayscale": False,
+            "clahe": False,
+            "clahe_clip": 2.0,
+            "clahe_grid": 8,
+            "rotation": 0,
+            "overlay_alpha": 0.5,
+            "bbox_thickness": 2,
+        }
+        params.update(default_params)
+        for name, var in self.param_vars.items():
+            if isinstance(var, tk.BooleanVar):
+                var.set(default_params[name])
+            elif isinstance(var, (tk.IntVar, tk.DoubleVar)):
+                var.set(default_params[name])
+
+    def update_param(self, name, value):
+        global params
+        params[name] = value
+
+    def update_barcode_selection(self):
+        global scan_qr, scan_aztec
+        scan_qr = self.barcode_types["QR Code"].get()
+        scan_aztec = self.barcode_types["Aztec"].get()
+
+    def toggle_qr(self):
+        global enable_qrcode
+        enable_qrcode = not enable_qrcode
+        self.qr_button.config(text="LEFT Disabled" if not enable_qrcode else "LEFT Enabled")
+
+    def toggle_aztec(self):
+        global enable_aztec
+        enable_aztec = not enable_aztec
+        self.aztec_button.config(text="RIGHT Disabled" if not enable_aztec else "RIGHT Enabled")
+
+    def toggle_master(self):
+        global enable_master
+        enable_master = not enable_master
+        self.master_button.config(text="MASTER Disabled" if not enable_master else "MASTER Enabled")
+        self.update_qr_aztec_buttons()
+
+    def update_qr_aztec_buttons(self):
+        state = "disabled" if enable_master else "normal"
+        self.qr_button.config(state=state)
+        self.aztec_button.config(state=state)
+        if enable_master:
+            self.qr_button.config(text="LEFT Disabled")
+            self.aztec_button.config(text="RIGHT Disabled")
+        else:
+            self.qr_button.config(text="LEFT Enabled" if enable_qrcode else "LEFT Disabled")
+            self.aztec_button.config(text="RIGHT Enabled" if enable_aztec else "RIGHT Disabled")
+
+    def update_zoom_left(self, value):
+        global zoom_left
+        zoom_left = float(value)
+
+    def update_zoom_right(self, value):
+        global zoom_right
+        zoom_right = float(value)
+
+    def update_zoom_master(self, value):
+        global zoom_master
+        zoom_master = float(value)
+
+    def toggle_param_panel(self):
+        self.param_visible = not self.param_visible
+        if self.param_visible:
+            self.toggle_param_btn.config(text="HIDE PARAMETERS")
+            self.param_wrapper.grid()
+            self.log_table_frame.grid_remove()
+        else:
+            self.toggle_param_btn.config(text="SHOW PARAMETERS")
+            self.param_wrapper.grid_remove()
+            self.log_table_frame.grid()
+            self.update_log_table()  
+
+    def update_log_table(self):
+        for item in self.tree.get_children():
+            self.tree.delete(item)
+        for date, time_val, hasil, jenis in self.scan_log:
+            display_hasil = (hasil[:30] + '...') if len(hasil) > 30 else hasil
+            self.tree.insert("", "end", values=(date, time_val, display_hasil, jenis))
+
+
+    def update_param_and_label(self, name, value, label):
+        global params
+        if isinstance(self.param_vars[name], tk.IntVar):
+            value = int(float(value))
+            label_text = str(value)
+        else:
+            value = float(value)
+            label_text = f"{value:.2f}"
+        params[name] = value
+        label.config(text=label_text)
+
+    def update_frame(self):
+        if not self.running:
+            return
+        ret, frame = self.cap.read()
+        if ret:
+            original_frame = frame.copy()
+            frame = process_image_enhancements(frame)
+            rois = setup_rois(frame)
+            frame = process_rois(frame, rois, self.frame_queues)
+            new_barcodes, captured_images, barcode_types = process_results(frame, self.result_queue, self.barcode_cooldown)
+
+            if new_barcodes and captured_images:
+                last_barcode = new_barcodes[-1]
+                last_crop = captured_images[-1]
+                last_type = barcode_types[-1]
+                is_qr = last_type.lower() == "qrcode"
+                is_aztec = last_type.lower() == "aztec"
+
+                is_duplicate = False
+                if is_qr:
+                    if self.last_qr_content == last_barcode:
+                        is_duplicate = True
+                    else:
+                        self.last_qr_content = last_barcode
+                elif is_aztec:
+                    if self.last_aztec_content == last_barcode:
+                        is_duplicate = True
+                    else:
+                        self.last_aztec_content = last_barcode
+
+                if is_duplicate:
+                    pass
+                else:
+                    if last_crop is not None and isinstance(last_crop, np.ndarray) and last_crop.size > 0:
+                        try:
+                            img_crop = cv2.cvtColor(last_crop, cv2.COLOR_BGR2RGB)
+                            img_crop = cv2.resize(img_crop, (120, 120), interpolation=cv2.INTER_AREA)
+                            imgtk_crop = ImageTk.PhotoImage(Image.fromarray(img_crop))
+                            
+                            if is_qr:
+                                self.qr_crop_label.imgtk = imgtk_crop
+                                self.qr_crop_label.config(image=imgtk_crop)
+                            elif is_aztec:
+                                self.aztec_crop_label.imgtk = imgtk_crop
+                                self.aztec_crop_label.config(image=imgtk_crop)
+                        except Exception as e:
+                            print(f"[ERROR] Gagal memproses crop image: {e}")
+                            if is_qr:
+                                self.qr_crop_label.config(image='')
+                            elif is_aztec:
+                                self.aztec_crop_label.config(image='')
+                    else:
+                        if is_qr:
+                            self.qr_crop_label.config(image='')
+                        elif is_aztec:
+                            self.aztec_crop_label.config(image='')
+                    try:
+                        full_rgb = cv2.cvtColor(original_frame, cv2.COLOR_BGR2RGB)
+                        full_resized = cv2.resize(full_rgb, (130, 110), interpolation=cv2.INTER_AREA)
+                        imgtk_full = ImageTk.PhotoImage(Image.fromarray(full_resized))
+                        self.full_frame_label.imgtk = imgtk_full
+                        self.full_frame_label.config(image=imgtk_full)
+                    except Exception as e:
+                        print(f"[ERROR] Gagal menampilkan full frame: {e}")
+                        self.full_frame_label.config(image='')
+
+                    # === Update label hasil ===
+                    current_time = time.strftime("%H:%M:%S")
+                    current_date = time.strftime("%d/%m/%Y")
+                    jenis = "QR Code" if is_qr else "Aztec"
+                    current_datetime = f"[{current_time} {current_date}]"
+
+                    if is_qr:
+                        self.detected_qr_label.config(text=f"{current_datetime}\n{last_barcode}")
+                    elif is_aztec:
+                        self.detected_aztec_label.config(text=f"{current_datetime}\n{last_barcode}")
+
+                    # === Simpan ke log ===
+                    self.scan_log.insert(0, (current_date, current_time, last_barcode, jenis))
+                    if len(self.scan_log) > 100:
+                        self.scan_log.pop()
+
+                    if not self.param_visible:
+                        self.update_log_table()
+
+            display_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            img_main = ImageTk.PhotoImage(Image.fromarray(display_frame))
+            self.video_label.imgtk = img_main
+            self.video_label.config(image=img_main)
+
+        self.root.after(1, self.update_frame)
+
+    def on_close(self):
+        self.running = False
+        for q in self.frame_queues.values():
+            q.put(None)
+        self.cap.release()
+        self.root.destroy()
+
+
+# ---------------------- MAIN ----------------------
+if __name__ == "__main__":
+    root = tk.Tk()
+    app = BarcodeApp(root)
+    root.protocol("WM_DELETE_WINDOW", app.on_close)
+    root.mainloop()
